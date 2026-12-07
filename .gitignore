@@ -1,0 +1,22 @@
+# Hemligheter — får aldrig hamna i repot
+secrets.yaml
+
+# ESPHome-byggartefakter och cache
+.esphome/
+*.bin
+*.elf
+*.map
+.pio/
+.pioenvs/
+.piolibdeps/
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Editor/OS
+.vscode/
+.idea/
+.DS_Store

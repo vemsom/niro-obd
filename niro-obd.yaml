@@ -1,0 +1,46 @@
+---
+# DIY OBD-läsare för Kia e-Niro DE (SHP26G) — milstolpe 1.
+# Endast WiFi + OTA + loggning. Ingen CAN-trafik, inga skrivningar på bussen.
+# Hemligheter ligger i secrets.yaml (gitignorerad). Se secrets.yaml.example.
+
+substitutions:
+  device_name: niro-obd
+  friendly_name: Niro OBD
+
+esphome:
+  name: ${device_name}
+  friendly_name: ${friendly_name}
+  comment: Read-only OBD-läsare, milstolpe 1 (WiFi + OTA)
+  # Ingen web_server: all konfiguration sker via HA/ESPHome-API:t.
+
+esp32:
+  # ESP32-C3 SuperMini använder samma flash-layout som DevKitM-1 (4 MB, ingen PSRAM).
+  board: esp32-c3-devkitm-1
+  framework:
+    # esp-idf krävs senare för TWAI (esp32_can); Arduino-ramverket stöds inte.
+    type: esp-idf
+
+# SuperMinins USB-C går direkt till C3:ans inbyggda USB-JTAG (GPIO18/19),
+# det finns ingen USB-seriechip. Loggen måste därför ut på USB_SERIAL_JTAG.
+logger:
+  level: INFO
+  hardware_uart: USB_SERIAL_JTAG
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+  reboot_timeout: 60min
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  # Reserv-AP om hemmanätet inte nås (t.ex. i bilen) — OTA kan då köras direkt
+  # mot dongelns eget nät.
+  ap:
+    ssid: "${device_name} fallback"
+    password: !secret wifi_ap_password
+  power_save_mode: light
