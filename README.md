@@ -1,34 +1,283 @@
 # niro-obd
 
-DIY OBD-läsare för Kia e-Niro DE (SHP26G): ESP32-C3 + SN65HVD230 på en
-vinklad OBD2-kabel, som publicerar batteridata till Home Assistant via ESPHome.
-**Read-only** — inga skrivningar på CAN-bussen.
+A read-only OBD2 reader for a Kia e-Niro DE (model code SHP26G). An ESP32-C3
+listens to the car's diagnostic CAN bus through a 3.3 V CAN transceiver, runs
+ESPHome, and publishes the traction battery's numbers to Home Assistant: state of
+charge, pack voltage, current and power, cell voltages, temperatures, battery
+health, the 12 V battery and the odometer.
 
-Detta är en platshållare. Fullständig README (arkitektur, CAN-tabell,
-säkerhetsregler) skrivs separat.
+You buy the parts, wire them into an angled OBD2 plug, flash the firmware once
+over USB-C and update it over the network from then on. The dongle is a
+passenger on the bus, never a driver: it reads and it answers the transport
+protocol, nothing else. See [Read-only by design](#read-only-by-design) for what
+that means in bytes.
+
+The project is a work in progress. Milestone 1 (ESPHome base, Wi-Fi, OTA) is in
+this repository; CAN reading and the battery sensors follow. Honest status for
+every step is in [Status](#status).
+
+## What it reports
+
+| Sensor | Unit | How it is derived |
+|--------|------|-------------------|
+| State of charge (SOC) | % | `B10/2` |
+| Pack voltage | V | `[B19:B20]/10` |
+| Pack current | A | `(65536-([B17:B18]))/10` |
+| Pack power | W | voltage times current |
+| Cell voltage max / min | V | `B31/50` / `B34/50` |
+| Cell temperature max / min | raw | `B21` / `B22` |
+| Module temperatures 1-5 | raw | `B23`, `B25`, `B26`, `B27`, `B28` |
+| 12 V battery | V | `B38*0.1` |
+| Energy charged | counter, 0.1 steps | `([B49:B50]*65536+[B51:B52])/10` |
+| State of health (SOH) | % | `[B34:B35]/10` |
+| Display SOC | % | `B41/2` |
+| Weakest / strongest cell number | index | `B39` / `B36` |
+| Odometer | counter | `[B5:B6]` |
+
+Offsets refer to the byte positions of the UDS response; the full request
+definitions, with the exact formulas and their source, are in
+[Requesting the data](#requesting-the-data). This is what the car exposes; which
+of the fields the firmware already publishes is a separate question, answered
+under [Status](#status).
+
+## How it fits together
+
+```
+ car OBD2 socket        dongle                                home network
+ ───────────────        ─────────────────────────────────     ─────────────
+ pin 6  CAN-H ─┐
+ pin 14 CAN-L ─┴─► SN65HVD230 ──► ESP32-C3 (TWAI) ── Wi-Fi ──► ESPHome API
+ pin 16 +12 V ──► fuse ─► TVS ─► buck 12→5 V ─► 5V pin            │
+ pin 4/5 GND ────────────────────────────────┘                    ▼
+                                                          Home Assistant
+```
+
+- **ESP32-C3** with the esp-idf framework, because the CAN controller (TWAI)
+  needs it. The board definition is `esp32-c3-devkitm-1`: the C3 SuperMini has
+  the same 4 MB flash layout and no board definition of its own.
+- **SN65HVD230** is the physical layer. It runs from 3.3 V and accepts 3.3 V
+  logic, so it connects to the C3 without level shifting.
+- **ESPHome** holds everything: Wi-Fi, the encrypted API to Home Assistant, OTA
+  updates, and (from milestone 3) an external component that implements ISO-TP.
+  Sensor entities are declared in YAML and turn into Home Assistant entities
+  automatically.
+- **The car**: the battery management system answers UDS requests on `0x7E4`.
+  Replies are longer than a CAN frame, which is the whole technical difficulty of
+  this project - see [Why ISO-TP is required](#why-iso-tp-is-required).
+
+## Parts
+
+| Part | Notes |
+|------|-------|
+| ESP32-C3 SuperMini | Any C3 board with 4 MB flash works; the pin choices assume this one |
+| SN65HVD230 CAN transceiver module | 3.3 V supply **and** 3.3 V logic. A 5 V-only transceiver needs level shifting on RX/TX |
+| Angled OBD2 plug or extension cable | You solder to pins 4, 5, 6, 14, 16. An angled extension keeps the dongle out of the knee |
+| 12 V to 5 V buck converter | At least 1 A, low quiescent current matters more than peak current |
+| Fuse, 500 mA slow | On the permanently live +12 V pin |
+| SMBJ24A TVS diode | Unidirectional, 24 V standoff |
+| 10 kOhm resistor | Sets the transceiver to high-speed mode |
+
+Wiring, pinout, current budget and sleep behaviour: [docs/HARDWARE.md](docs/HARDWARE.md).
+Passive CAN listening, log format, Home Assistant entities and bench
+verification: [docs/CANBUS.md](docs/CANBUS.md).
+
+`can-sender.example.yaml` is a bench tool, not part of the dongle build: a
+second ESP32 that sends test frames at 500 kbit/s in `NO_ACK` mode so the
+listener can be verified without the car. Copy it to `can-sender.yaml`, fill in
+the secrets and flash it on the bench node.
+
+## Build and flash
+
+```sh
+cp secrets.yaml.example secrets.yaml   # fill in Wi-Fi, generate the API key and OTA password
+esphome config niro-obd.yaml           # validates the YAML
+esphome run niro-obd.yaml              # first flash over USB-C
+```
+
+`secrets.yaml` is git-ignored and must never be committed. It holds your Wi-Fi
+credentials, the API encryption key and the OTA password; the repository only
+contains `!secret` references and an example file.
+
+The first flash has to go over USB because the device is not on the network yet.
+After that, `esphome run` finds the device over the network and updates it over
+the air. If the dongle cannot reach your Wi-Fi it falls back to its own access
+point, so it can still be reached and re-flashed inside the car.
+
+The C3's USB-C connector is wired straight to the chip's USB-JTAG pins; there is
+no separate USB serial chip. That is why the logger in `niro-obd.yaml` runs on
+`USB_SERIAL_JTAG` - with the default UART setting you get no log output at all.
+
+## Requesting the data
+
+### Addressing
+
+| Item | Value |
+|------|-------|
+| Bus | Classic CAN, 500 kbit/s, 11-bit identifiers, ISO 15765-4, OBD2 pins 6 and 14 |
+| Protocol | UDS (ISO 14229) over ISO-TP (ISO 15765-2) |
+| Request ID, battery management system | `0x7E4` |
+| Response ID, battery management system | `0x7EC` (request ID + 8) |
+| Request ID, odometer | `0x7C6` |
+| Response ID, odometer | `0x7CE` (request ID + 8) |
+| Header setting for the BMS (ELM327 style) | `ATSH7E4` |
+| Header setting for the odometer request | `ATSH7C6`, plus `ATFCSH7C6` for the flow-control frames |
+| Timeout setting in the source profile | `ATST96` (96 units, 4 ms per unit in ELM327 terms) |
+
+The identifiers come from the reference profile quoted in [Sources](#sources); on
+an 11-bit UDS pair the responder is the request identifier plus 8.
+
+### The three requests
+
+Byte notation follows the source profile: `B10` is one byte, `[B19:B20]` is a
+16-bit big-endian value (high byte first), and the offsets are given unchanged so
+that they can be checked against the profile directly.
+
+**Request 1 - battery status.** The profile stores the request as the hex string
+`2201019`, i.e. it starts with the UDS service `0x22` (ReadDataByIdentifier).
+
+| Field | Expression | Unit |
+|-------|------------|------|
+| `HV_A` | `(65536-([B17:B18]))/10` | A |
+| `HV_V` | `[B19:B20]/10` | V |
+| `HV_W` | `([B19:B20]/10)*((65536-([B17:B18]))/10)` | W |
+| `HV_T_MAX` | `B21` | no scaling in the profile |
+| `HV_T_MIN` | `B22` | no scaling in the profile |
+| `HV_T_1` | `B23` | no scaling in the profile |
+| `HV_T_2` | `B25` | no scaling in the profile |
+| `HV_T_3` | `B26` | no scaling in the profile |
+| `HV_T_4` | `B27` | no scaling in the profile |
+| `HV_T_5` | `B28` | no scaling in the profile |
+| `HV_C_V_MAX` | `B31/50` | V |
+| `HV_C_V_MIN` | `B34/50` | V |
+| `LV_V` | `B38*0.1` | V |
+| `KWH_CHARGED` | `([B49:B50]*65536+[B51:B52])/10` | counter, 0.1 steps |
+| `SOC` | `B10/2` | % |
+
+The profile also defines `REGEN_MAX` (`[B11:B12]/100`), `POWER_MAX`
+(`[B13:B14]/100`), `HV_T_I` (`B30`), `HV_C_V_MAX_NO` (`B33`) and `HV_C_V_MIN_NO`
+(`B35`). They are not used here yet.
+
+**Request 2 - battery health.** Profile string `2201057`.
+
+| Field | Expression | Unit |
+|-------|------------|------|
+| `SOH` | `[B34:B35]/10` | % |
+| `SOC_D` | `B41/2` | % |
+| `HV_C_D_MIN` | `[B37:B38]/10` | V |
+| `HV_C_D_MIN_NO` | `B39` | cell number |
+| `HV_C_D_MAX_NO` | `B36` | cell number |
+
+`HV_C_D_MIN` is the voltage of the weakest cell and `HV_C_D_MIN_NO` tells you
+which cell that is; together they explain a sudden loss of range far better than
+the pack voltage alone.
+
+**Request 3 - odometer.** Profile string `22B002`, sent with the header set to
+`0x7C6`.
+
+| Field | Expression | Unit |
+|-------|------------|------|
+| `ODOMETER` | `[B5:B6]` | no scaling in the profile |
+
+## Why ISO-TP is required
+
+A classic CAN frame carries at most 8 data bytes. UDS therefore starts every
+message with a protocol control byte, which leaves 7 bytes for payload in a
+"single frame". The answer to the first request is several dozen bytes long, so
+it cannot arrive in one frame. The transport layer (ISO-TP, ISO 15765-2) splits
+it:
+
+1. The tester sends the request as one single frame (PCI `0x0n`, `n` = payload
+   length).
+2. The ECU answers with a **first frame**: `0x1` followed by the total length and
+   the first 6 payload bytes.
+3. The tester answers with a **flow control** frame: clear to send, block size,
+   minimum separation time.
+4. The ECU sends **consecutive frames**, each starting with `0x2` and a 4-bit
+   sequence number that wraps from `0xF` to `0x0`.
+5. The tester concatenates the frames and only then applies the byte offsets
+   above - an offset counted per CAN frame would point at the wrong byte.
+
+This is why the firmware needs an external ESPHome component rather than a
+`canbus` trigger: the ESPHome CAN bus support gives you frames, and ISO-TP needs
+a small state machine on top of them, with per-request buffers, timeouts and
+sequence checking. It is also the reason the transceiver's transmit pin stays
+disconnected until milestone 3: without the flow control frame the ECU will never
+send the consecutive frames.
+
+## Read-only by design
+
+Everything below is a hard rule, not a preference.
+
+- Only two things are ever transmitted: UDS `0x22` (ReadDataByIdentifier)
+  requests, and ISO-TP flow control.
+- **The CAN controller runs in listen-only mode.** It receives frames but never
+  acknowledges one, and the driver refuses to transmit while in that mode - the
+  bus cannot even tell the dongle is there.
+- **Forbidden services:** `0x2E` (WriteDataByIdentifier), `0x31` (RoutineControl),
+  `0x10` (DiagnosticSessionControl), and anything else that writes a value,
+  starts a routine or changes session or state.
+- During milestones 1 and 2 the transceiver's `D` (transmit data) pin is left
+  **physically unconnected**. A dongle that cannot drive the bus cannot damage
+  anything, and no firmware bug can change that.
+- Transmit is wired only in milestone 3, when ISO-TP flow control makes it
+  unavoidable - and then it is restricted to the frames listed above.
+- The transceiver's `Rs` pin is set for high-speed mode, but it is not a
+  listen-only pin: on this part, real read-only protection comes from the
+  unconnected transmit line and from the code itself.
+
+## Power and electrical safety
+
+- **Fuse** 500 mA slow on pin 16. It protects the cable and the dongle, not the
+  car, and keeps a fault in the dongle from pulling the permanently live socket
+  down.
+- **TVS diode** (SMBJ24A, unidirectional) between +12 V and ground, before the
+  buck, cathode towards +12 V. It absorbs load dumps and inductive spikes.
+- **Buck** 12 V to 5 V, at least 1 A, low quiescent current. Feed the board's
+  `5V` pin; **never** put 5 V on the `3V3` pin, which back-feeds the on-board
+  regulator.
+- **Deep sleep** when the bus goes quiet (5 minutes proposed) and wake on CAN
+  activity through `GPIO4`, which is one of the few pins that can wake a C3.
+  Target: under 1 mA asleep. 1 mA costs about 0.7 Ah per month.
+- One **star ground** point; all logic runs at 3.3 V.
+- **No 120 Ohm terminator in the dongle** unless you measure about 120 Ohm
+  between pins 6 and 14 with the ignition off. A healthy bus measures about
+  60 Ohm, because the car already terminates both ends.
+
+The full wiring diagram, the current budget per state and the sleep sequence are
+in [docs/HARDWARE.md](docs/HARDWARE.md).
 
 ## Status
 
-| # | Milstolpe | Status |
+Statuses refer to code in this repository and to the hardware it has actually
+run on. Nothing has been verified in a car yet.
+
+| # | Milestone | Status |
 |---|-----------|--------|
-| 1 | ESPHome på ESP32-C3, WiFi + OTA, ingen CAN | config validerar; hårdvaruverifiering kvar |
-| 2 | Passiv CAN-lyssning 500 kbit/s | planerad |
-| 3 | ISO-TP + SOC ur `22 01 01 9` | planerad |
-| 4 | Fler sensorer (LV_V, temperaturer, cellspänningar, SOH, mätarställning) | planerad |
-| 5 | Publicering i HA med `state_class` för långtidsstatistik | planerad |
+| 1 | ESPHome on the ESP32-C3: Wi-Fi, encrypted API, OTA, no CAN at all | **Delivered in code.** `esphome config` validates and the firmware compiles (ESPHome 2026.11, esp-idf 5.5, flash 45.5 %, RAM 31.5 %). Boot, Wi-Fi join, discovery in Home Assistant and OTA are **not** verified on hardware yet - no board has been on the bench. |
+| 2 | Passive listening at 500 kbit/s, frame logging, frames-per-second sensor | **Delivered in code.** TWAI runs in `LISTENONLY` at 500 kbit/s with a wildcard `on_frame` trigger, rate-limited logging and health sensors (frames/s, total, TX/RX error counters, bus-off, last frame). `esphome config` validates and the firmware compiles (flash 46.5 %, RAM 31.7 %). No frame has been received from a car yet: there is no board and no car on the bench, see [docs/CANBUS.md](docs/CANBUS.md) for the bench procedure. |
+| 3 | ISO-TP component and SOC from the first request | **Planned.** The transmit pin is connected at this point, for flow control only. |
+| 4 | Remaining signals: 12 V battery, temperatures, cell voltages, SOH, odometer | **Planned.** |
+| 5 | Home Assistant entities with `state_class` so long-term statistics are kept, plus a dashboard view | **Planned.** |
 
-## Snabbstart
+A milestone is only marked delivered when the code is in this repository and
+builds; it is only marked verified when it has run against the car.
 
-```sh
-cp secrets.yaml.example secrets.yaml   # fyll i WiFi + generera nycklar
-esphome config niro-obd.yaml           # validera
-esphome run niro-obd.yaml              # första flashningen sker över USB
-```
+## Sources
 
-Därefter sker uppdateringar trådlöst med `esphome run` (OTA).
+- `vehicle_profiles/kia/niro-ev.json` in
+  [meatpiHQ/wican-fw](https://github.com/meatpiHQ/wican-fw) - origin of every
+  request, byte offset and formula above, and of the header and timeout
+  settings.
+- ISO 15765-2 (ISO-TP transport), ISO 14229 (UDS services) and ISO 15765-4
+  (500 kbit/s diagnostic CAN).
+- The byte offsets come from a third-party profile and are **not yet confirmed
+  against this car**. Treat the first reading of each request as a test: check
+  that the values are plausible before wiring them into a dashboard.
 
-Hårdvara, inkoppling och säkerhet: [docs/HARDWARE.md](docs/HARDWARE.md).
+The formulas are specific to this model. Other Kias and Hyundais share the same
+request identifiers in many cases, but the offsets must not be assumed to carry
+over.
 
-## Licens
+## License
 
-MIT, se [LICENSE](LICENSE).
+MIT, see [LICENSE](LICENSE).

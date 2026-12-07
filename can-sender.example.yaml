@@ -1,0 +1,65 @@
+---
+# BÄNKVERKTYG — INTE för dongeln i bilen.
+#
+# En andra ESP32 (C3/S3 med SN65HVD230) som sänder testframes på 500 kbit/s så
+# att niro-obd:s passiva lyssning kan verifieras utan bil. Den här filen byggs
+# och flashas bara på bänknoden.
+#
+# Koppling på bänken:
+#   CAN-H ── CAN-H   (båda noderna)
+#   CAN-L ── CAN-L
+#   GND  ── GND      (gemensam jord, nödvändig)
+#   120 Ω i vardera änden av slingan ⇒ ~60 Ω mellan CAN-H och CAN-L med allt av.
+#
+# Sändaren kör NO_ACK: lyssnaren står i LISTENONLY och ack:ar aldrig, och en
+# sändare i NORMAL-läge skulle då få ACK-fel, felräkna och till slut gå i
+# bus-off. NO_ACK sänder utan att kräva ack — precis rätt på en bänk utan
+# aktiva noder (i bilen får den aldrig användas).
+
+substitutions:
+  device_name: can-sender
+
+esphome:
+  name: ${device_name}
+  comment: Bänksändare för niro-obd-verifiering (500 kbit/s, NO_ACK)
+
+esp32:
+  board: esp32-c3-devkitm-1
+  framework:
+    type: esp-idf
+
+logger:
+  level: INFO
+  hardware_uart: USB_SERIAL_JTAG
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "${device_name} fallback"
+    password: !secret wifi_ap_password
+
+canbus:
+  - platform: esp32_can
+    id: bench_bus
+    can_id: 0x1A0
+    bit_rate: 500KBPS
+    mode: NO_ACK
+    rx_pin: GPIO4
+    tx_pin: GPIO5
+
+# 20 frames/s: nog för att frames/s-mätaren ska röra sig tydligt och för att
+# loggen ska gå att läsa. Byt intervall för att testa högre last.
+interval:
+  - interval: 50ms
+    then:
+      - canbus.send:
+          canbus_id: bench_bus
+          can_id: 0x1A0
+          data: [0xF1, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3C]
+  - interval: 500ms
+    then:
+      - canbus.send:
+          canbus_id: bench_bus
+          can_id: 0x123
+          data: [0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04]

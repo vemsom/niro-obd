@@ -1,5 +1,7 @@
 # Hemligheter — får aldrig hamna i repot
 secrets.yaml
+# Bänksändaren kopieras från can-sender.example.yaml och innehåller hemligheter
+can-sender.yaml
 
 # ESPHome-byggartefakter och cache
 .esphome/

@@ -28,7 +28,7 @@ OBD 4/5 (GND) ────────────────────┴─
 
 SuperMini 3V3 ── SN65HVD230 VCC (3,3 V)
 SuperMini GND ── SN65HVD230 GND
-SuperMini GPIO5 (TX) ── SN65HVD230 D   (milstolpe 3+, krävs för ISO-TP flow control)
+SuperMini GPIO5 (TX) ── (ej inkopplad; SN65HVD230 D först i milstolpe 3)
 SN65HVD230 R ── SuperMini GPIO4 (RX)   (GPIO4 kan väcka ur deep sleep)
 SN65HVD230 CANH ── OBD 6
 SN65HVD230 CANL ── OBD 14
@@ -66,9 +66,18 @@ Matningsvägen, i ordning från OBD-kontakten:
 ## SN65HVD230
 
 - 3,3 V matning, 3,3 V-logik — passar C3 direkt, ingen nivåkonverterare.
-- `Rs` till jord via 10 kΩ ger high-speed-läge (max slew rate). Rs till 3,3 V
-  sätter kretsen i **standby** — sändaren avstängd, mottagaren aktiv men
-  långsammare. SN65HVD230 har ingen riktig listen-only-pinne som TJA1051T/3.
+- `Rs` till jord via 10 kΩ ger high-speed-läge (max slew rate).
+- `Rs` till 3,3 V ger enligt TI ett lågströms **standby-läge som TI själv kallar
+  "listen only"**: drivaren stängs av, mottagaren är kvar aktiv för att
+  controllern ska kunna se aktivitet på bussen. Det skiljer sig från TJA1051T/3
+  genom att mottagaren går i lågeffektläge — att den då avkodar 500 kbit/s
+  felfritt är inte specificerat i databladet.
+- **Därför sitter Rs kvar på jord.** Skyddet mot oavsiktlig sändning tas i
+  stället i två steg som inte påverkar mottagningen: D-pinnen är fysiskt
+  okopplad, och TWAI:n körs i `LISTENONLY` där drivrutinen vägrar sända
+  (se [CANBUS.md](CANBUS.md#varför-det-inte-kan-sändas)). Vill du ha även den
+  chipinterna drivaren avstängd går det att koppla `Rs` till 3,3 V — mät då
+  först att frames/s-mätaren orkar följa trafiken innan det blir permanent.
 - **Milestone 1 och 2: koppla inte in D (TX) alls.** Utan TX kan dongeln
   fysiskt inte sända en enda frame, vilket är det starkaste read-only-skyddet
   som finns. TX kopplas in först i milstolpe 3, när ISO-TP kräver flow
@@ -114,3 +123,6 @@ eller en 12→5 V-modul specad < 0,1 mA) om mätningen hamnar över 1–2 mA.
   `0x10` (DiagnosticSessionControl) och allt annat som ändrar tillstånd.
 - Koppla inte in TX förrän kod som kan sända finns medvetet granskad.
 - Ingen 12 V-logik nära C3:ans pinnar; allt Logiknivå-arbete sker på 3,3 V.
+
+Milstolpe 2 (passiv lyssning, entiteter i HA, bänkverifiering) beskrivs i
+[CANBUS.md](CANBUS.md).

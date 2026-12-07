@@ -1,6 +1,8 @@
 ---
-# DIY OBD-läsare för Kia e-Niro DE (SHP26G) — milstolpe 1.
-# Endast WiFi + OTA + loggning. Ingen CAN-trafik, inga skrivningar på bussen.
+# DIY OBD-läsare för Kia e-Niro DE (SHP26G) — milstolpe 2.
+# Passiv CAN-lyssning på 500 kbit/s. Allt som rör bussen är läsning:
+# TWAI:n körs i LISTENONLY (ack:ar aldrig, vägrar sända) och transceiverns
+# D-pinne är inte inkopplad. Det finns ingen canbus.send i den här filen.
 # Hemligheter ligger i secrets.yaml (gitignorerad). Se secrets.yaml.example.
 
 substitutions:
@@ -10,14 +12,14 @@ substitutions:
 esphome:
   name: ${device_name}
   friendly_name: ${friendly_name}
-  comment: Read-only OBD-läsare, milstolpe 1 (WiFi + OTA)
+  comment: Read-only OBD-läsare, milstolpe 2 (passiv CAN-lyssning)
   # Ingen web_server: all konfiguration sker via HA/ESPHome-API:t.
 
 esp32:
   # ESP32-C3 SuperMini använder samma flash-layout som DevKitM-1 (4 MB, ingen PSRAM).
   board: esp32-c3-devkitm-1
   framework:
-    # esp-idf krävs senare för TWAI (esp32_can); Arduino-ramverket stöds inte.
+    # esp-idf krävs för TWAI (esp32_can); Arduino-ramverket stöds inte.
     type: esp-idf
 
 # SuperMinins USB-C går direkt till C3:ans inbyggda USB-JTAG (GPIO18/19),
@@ -25,6 +27,11 @@ esp32:
 logger:
   level: INFO
   hardware_uart: USB_SERIAL_JTAG
+  logs:
+    # canbus-logikens egen loop loggar varje mottagen frame på DEBUG. Vår
+    # egen, taktade logg (tag "can") räcker; håll canbus tyst även om nivån
+    # höjs till DEBUG, annars dränks loggen vid några hundra frames/s.
+    canbus: WARN
 
 api:
   encryption:
@@ -44,3 +51,144 @@ wifi:
     ssid: "${device_name} fallback"
     password: !secret wifi_ap_password
   power_save_mode: light
+
+# ---------------------------------------------------------------------------
+# Passiv CAN-lyssning
+# ---------------------------------------------------------------------------
+# Läget LISTENONLY sätter TWAI i TWAI_MODE_LISTEN_ONLY: den tar emot frames
+# utan att skicka ACK och driverutiner sänder aldrig på bussen. Dessutom
+# returnerar esp32_can::send_message() alltid ERROR_FAIL i det här läget, så
+# även en framtida canbus.send-action skulle vara verkningslös. Sista barriären
+# är fysisk: SN65HVD230:s D-pinne kopplas in först i milstolpe 3.
+canbus:
+  - platform: esp32_can
+    id: can_bus
+    # can_id är bara default-ID för canbus.send — schemat kräver fältet.
+    # Vi sänder aldrig, så värdet används inte.
+    can_id: 0
+    bit_rate: 500KBPS
+    mode: LISTENONLY
+    rx_pin: GPIO4
+    # TX-pinnen måste anges av schemat men drivs aldrig i LISTENONLY och
+    # kopplas inte till transceivern förrän milstolpe 3.
+    tx_pin: GPIO5
+    # e-Niro:s diagnosbuss ligger typiskt på några hundra frames/s. 64 platser
+    # i RX-kön gör att en WiFi-paus inte tappar frames.
+    rx_queue_len: 64
+    max_frames_per_loop: 100
+    on_frame:
+      # Masken är ett jokertecken-uttryck: canbus jämför
+      #   can_id == (mottaget_id & can_id_mask)
+      # (canbus.cpp), så mask 0x000 matchar samtliga standard-ID:n. Med
+      # mask 0x7FF hade bara ID 0 matchat — inget annat.
+      - can_id: 0x000
+        can_id_mask: 0x000
+        then:
+          - lambda: |-
+              uint32_t now = millis();
+              id(can_frames_total)++;
+
+              // Taktbegränsa till fyra loggrader/s (var 250:e ms) oavsett
+              // busstrafik. Formateringen och std::string-tilldelningen sker
+              // bara då — aldrig per frame.
+              if (id(can_log_next_ms) != 0 &&
+                  (int32_t) (now - id(can_log_next_ms)) < 0) {
+                return;
+              }
+              id(can_log_next_ms) = now + 250;
+
+              char hex[26] = {0};
+              size_t n = 0;
+              for (size_t i = 0; i < x.size() && i < 8; i++) {
+                n += snprintf(hex + n, sizeof(hex) - n, i == 0 ? "%02X" : " %02X",
+                              (unsigned) x[i]);
+              }
+
+              char line[80];
+              snprintf(line, sizeof(line), "0x%03X dlc=%u [%s] t=%lu ms",
+                       (unsigned) can_id, (unsigned) x.size(), hex,
+                       (unsigned long) now);
+              id(can_last_frame_text) = line;
+              ESP_LOGI("can", "%s", line);
+
+# ---------------------------------------------------------------------------
+# Tillstånd (endast läsning)
+# ---------------------------------------------------------------------------
+globals:
+  - id: can_frames_total
+    type: uint32_t
+    initial_value: "0"
+  - id: can_frames_prev_total
+    type: uint32_t
+    initial_value: "0"
+  - id: can_log_next_ms
+    type: uint32_t
+    initial_value: "0"
+  - id: can_last_frame_text
+    type: std::string
+    initial_value: '"ingen frame mottagen"'
+
+sensor:
+  # Hälsomätare: rör sig i HA när bussen talar. Noll = bilen sover eller
+  # ingen kontakt (RX-kabel/transceiver).
+  - platform: template
+    id: can_frames_per_sec
+    name: "CAN frames per sekund"
+    unit_of_measurement: "fps"
+    accuracy_decimals: 0
+    state_class: measurement
+    update_interval: 1s
+    lambda: |-
+      uint32_t total = id(can_frames_total);
+      uint32_t delta = total - id(can_frames_prev_total);
+      id(can_frames_prev_total) = total;
+      return (float) delta;
+
+  - platform: template
+    name: "CAN frames totalt"
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: 10s
+    lambda: return (float) id(can_frames_total);
+
+  # TX-felräknaren är kvittot på att vi inte sänder: den ska stå på 0.
+  - platform: template
+    id: can_tx_error_counter
+    name: "CAN TX-felräknare"
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: 5s
+    lambda: return (float) id(can_bus)->get_status().tx_error_counter;
+
+  # RX-felräknaren stiger vid dålig signal/terminering, inte vid normal trafik.
+  - platform: template
+    id: can_rx_error_counter
+    name: "CAN RX-felräknare"
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: 5s
+    lambda: return (float) id(can_bus)->get_status().rx_error_counter;
+
+binary_sensor:
+  - platform: template
+    id: can_bus_off
+    name: "CAN bus off"
+    entity_category: diagnostic
+    device_class: problem
+    lambda: return id(can_bus)->get_status().bus_off;
+
+# template-binary_sensor är händelsestyrd i ESPHome 2026.11 (ingen
+# update_interval), så tillståndet publiceras på en egen 5-sekunderstakt.
+interval:
+  - interval: 5s
+    then:
+      - binary_sensor.template.publish:
+          id: can_bus_off
+          state: !lambda return id(can_bus)->get_status().bus_off;
+
+text_sensor:
+  - platform: template
+    id: can_last_frame
+    name: "CAN senaste frame"
+    update_interval: 1s
+    lambda: return id(can_last_frame_text);
