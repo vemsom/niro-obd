@@ -77,6 +77,20 @@ Med tändningen på och bilen vaken:
 Med bilen avstängd och sovande: 0 frames/s inom någon minut. Det är den signal
 som deep sleep-logiken (milstolpe 6) ska använda.
 
+## Logiktest på värddatorn
+
+Lambdakoden går att köra utan hårdvara:
+
+```sh
+python3 tests/host/lambda_tests.py
+```
+
+Skriptet hämtar den faktiska lambda-texten ur `niro-obd.yaml` (kopierar den
+alltså inte), kompilerar den mot små stubbade `id()`/`millis()`/`ESP_LOGI` och
+kontrollerar frame-format, DLC 0, taktbegränsningen 4 rader/s, `millis()`-wrap,
+buffertlängd, att triggerns mask 0x000 matchar alla ID:n samt frames/s-deltat.
+Det bevisar logiken — inte att bussen nås.
+
 ## Verifiering på bänken (utan bil)
 
 Två sätt, båda kräver 500 kbit/s och **120 Ω i vardera änden** av den korta
