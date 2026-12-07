@@ -1,0 +1,221 @@
+{
+  "type": "vertical-stack",
+  "cards": [
+    {
+      "type": "markdown",
+      "title": "Batteriet direkt från BMS:en",
+      "content": "Egen OBD-dongel (ESPHome, read-only) som läser Kias BMS direkt: batteristatus var **10 s**, batterihälsa och odometer var **60 s**, alltid när tändningen är på.\n\nSkillnaden mot korten ovan: `kia_uvo` hämtar från Kias moln (kan ligga timmar efter och saknar spänning, ström, temperatur och cellvärden), dongeln läser bilen själv i realtid. Blir ett värde `unknown` betyder det att bilen sover eller att dongeln inte får svar — aldrig 0."
+    },
+    {
+      "type": "grid",
+      "columns": 3,
+      "square": false,
+      "cards": [
+        {
+          "type": "gauge",
+          "entity": "sensor.niro_obd_batteri_soc",
+          "name": "SOC (BMS)",
+          "needle": true,
+          "min": 0,
+          "max": 100,
+          "segments": [
+            {
+              "from": 0,
+              "color": "red"
+            },
+            {
+              "from": 10,
+              "color": "orange"
+            },
+            {
+              "from": 20,
+              "color": "green"
+            },
+            {
+              "from": 80,
+              "color": "light-green"
+            }
+          ]
+        },
+        {
+          "type": "gauge",
+          "entity": "sensor.niro_obd_12_v_batterispanning",
+          "name": "12 V-batteri",
+          "needle": true,
+          "min": 10,
+          "max": 16,
+          "segments": [
+            {
+              "from": 10,
+              "color": "red"
+            },
+            {
+              "from": 12,
+              "color": "orange"
+            },
+            {
+              "from": 12.6,
+              "color": "green"
+            },
+            {
+              "from": 14.6,
+              "color": "light-green"
+            }
+          ]
+        },
+        {
+          "type": "gauge",
+          "entity": "sensor.niro_obd_batteri_soh",
+          "name": "SOH",
+          "needle": true,
+          "min": 0,
+          "max": 100,
+          "segments": [
+            {
+              "from": 0,
+              "color": "red"
+            },
+            {
+              "from": 80,
+              "color": "orange"
+            },
+            {
+              "from": 90,
+              "color": "green"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "history-graph",
+      "title": "Packspänning, ström och effekt, 6 h",
+      "hours_to_show": 6,
+      "entities": [
+        {
+          "entity": "sensor.niro_obd_batterispanning",
+          "name": "Spänning (V)"
+        },
+        {
+          "entity": "sensor.niro_obd_batteristrom",
+          "name": "Ström (A)"
+        },
+        {
+          "entity": "sensor.niro_obd_batterieffekt",
+          "name": "Effekt (kW)"
+        }
+      ]
+    },
+    {
+      "type": "history-graph",
+      "title": "Batteritemperaturer, 24 h",
+      "hours_to_show": 24,
+      "entities": [
+        {
+          "entity": "sensor.niro_obd_batteritemperatur_hogsta",
+          "name": "Högsta (°C)"
+        },
+        {
+          "entity": "sensor.niro_obd_batteritemperatur_lagsta",
+          "name": "Lägsta (°C)"
+        },
+        {
+          "entity": "sensor.niro_obd_batteritemperatur_inlopp",
+          "name": "Inlopp (°C)"
+        }
+      ]
+    },
+    {
+      "type": "entities",
+      "title": "Celler och batterihälsa",
+      "state_color": true,
+      "entities": [
+        {
+          "entity": "sensor.niro_obd_cellspanning_hogsta",
+          "name": "Cellspänning högsta"
+        },
+        {
+          "entity": "sensor.niro_obd_cellspanning_lagsta",
+          "name": "Cellspänning lägsta"
+        },
+        {
+          "entity": "sensor.niro_obd_cellnummer_hogsta_cellspanning",
+          "name": "…i cell"
+        },
+        {
+          "entity": "sensor.niro_obd_cellnummer_lagsta_cellspanning",
+          "name": "…i cell (lägsta)"
+        },
+        {
+          "entity": "sensor.niro_obd_batteri_soc_display",
+          "name": "SOC visad i bilen"
+        },
+        {
+          "entity": "sensor.niro_obd_batteri_soh",
+          "name": "SOH"
+        },
+        {
+          "entity": "sensor.niro_obd_samsta_cellens_degradering",
+          "name": "Sämsta cellens degradering"
+        },
+        {
+          "entity": "sensor.niro_obd_cellnummer_mest_degraderad",
+          "name": "…mest degraderad cell"
+        },
+        {
+          "entity": "sensor.niro_obd_cellnummer_minst_degraderad",
+          "name": "…minst degraderad cell"
+        }
+      ]
+    },
+    {
+      "type": "entities",
+      "title": "Räknare",
+      "entities": [
+        {
+          "entity": "sensor.niro_obd_odometer",
+          "name": "Odometer (OBD)"
+        },
+        {
+          "entity": "sensor.niro_obd_laddad_energi_livstid",
+          "name": "Laddad energi livstid"
+        }
+      ]
+    },
+    {
+      "type": "markdown",
+      "content": "**Två odometrar.** `sensor.e_niro_odometer` (Kias moln) driver dag-/månads-/årsmätarna ovan och är den som gäller för körsträckestatistiken. `sensor.niro_obd_odometer` är dongelns egen avläsning och ska stämma med molnets värde inom några km — avviker den är det dongelns byte-offset som är fel, inte bilen. Byt inte källa i mätarna förrän de två är jämförda."
+    },
+    {
+      "type": "entities",
+      "title": "Dongelns hälsa (diagnostik)",
+      "state_color": true,
+      "entities": [
+        {
+          "entity": "sensor.niro_obd_can_frames_per_sekund",
+          "name": "Frames/s"
+        },
+        {
+          "entity": "sensor.niro_obd_can_frames_totalt",
+          "name": "Frames totalt"
+        },
+        {
+          "entity": "sensor.niro_obd_can_tx_felraknare",
+          "name": "TX-felräknare"
+        },
+        {
+          "entity": "sensor.niro_obd_can_rx_felraknare",
+          "name": "RX-felräknare"
+        },
+        {
+          "entity": "binary_sensor.niro_obd_can_bus_off",
+          "name": "Bus off"
+        },
+        {
+          "entity": "sensor.niro_obd_can_senaste_frame",
+          "name": "Senaste frame"
+        }
+      ]
+    }
+  ]
+}

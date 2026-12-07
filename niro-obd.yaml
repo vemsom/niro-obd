@@ -626,11 +626,13 @@ sensor:
     max_value: 1500000
 
   # Hälsomätare: rör sig i HA när bussen talar. Noll = bilen sover eller
-  # ingen kontakt (RX-kabel/transceiver).
+  # ingen kontakt (RX-kabel/transceiver). Diagnostic: hör till dongelns hälsa,
+  # inte till bilens mätvärden — men state_class behålls så LTS sparas.
   - platform: template
     id: can_frames_per_sec
     name: "CAN frames per sekund"
     unit_of_measurement: "fps"
+    entity_category: diagnostic
     accuracy_decimals: 0
     state_class: measurement
     update_interval: 1s
