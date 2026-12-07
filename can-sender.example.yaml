@@ -11,10 +11,10 @@
 #   GND  ── GND      (gemensam jord, nödvändig)
 #   120 Ω i vardera änden av slingan ⇒ ~60 Ω mellan CAN-H och CAN-L med allt av.
 #
-# Sändaren kör NO_ACK: lyssnaren står i LISTENONLY och ack:ar aldrig, och en
-# sändare i NORMAL-läge skulle då få ACK-fel, felräkna och till slut gå i
-# bus-off. NO_ACK sänder utan att kräva ack — precis rätt på en bänk utan
-# aktiva noder (i bilen får den aldrig användas).
+# Sändaren kör NO_ACK: den sänder utan att kräva ack, vilket räcker för att
+# verifiera mottagningen. Sedan milstolpe 3 står dongeln i NORMAL-läge och
+# ACK:ar, så NORMAL-läge fungerar också — men NO_ACK gör bänken oberoende av
+# att dongeln verkligen är vaken och korrekt inkopplad.
 
 substitutions:
   device_name: can-sender
