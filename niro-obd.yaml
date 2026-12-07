@@ -1,8 +1,9 @@
 ---
-# DIY OBD-läsare för Kia e-Niro DE (SHP26G) — milstolpe 3.
-# Läser SOC från BMS:ens UDS-svar på `22 01 01 09` (CAN 0x7E4 -> 0x7EC).
-# Svaret är 62 byte och kommer som ISO-TP first frame + consecutive frames;
-# transportlagret ligger i components/isotp (egen C++-komponent).
+# DIY OBD-läsare för Kia e-Niro DE (SHP26G) — milstolpe 4.
+# Läser BMS:ens UDS-svar på `22 01 01 09` (batteristatus), `22 01 05 07`
+# (batterihälsa) och `22 B0 02` (odometer). Batteristatusen är 62 byte och kommer
+# som ISO-TP first frame + consecutive frames; transportlagret ligger i
+# components/isotp (egen C++-komponent).
 # Det enda som någonsin sänds är UDS-tjänst 0x22 och ISO-TP flow control —
 # inga 0x2E/0x31/0x10 eller andra skriv-/rutintjänster finns i koden.
 # Hemligheter ligger i secrets.yaml (gitignorerad). Se secrets.yaml.example.
@@ -21,7 +22,7 @@ external_components:
 esphome:
   name: ${device_name}
   friendly_name: ${friendly_name}
-  comment: Read-only OBD-läsare, milstolpe 3 (ISO-TP + SOC)
+  comment: Read-only OBD-läsare, milstolpe 4 (ISO-TP + alla batterisignaler)
   # Ingen web_server: all konfiguration sker via HA/ESPHome-API:t.
 
 esp32:
@@ -154,21 +155,26 @@ globals:
 
 sensor:
   # -------------------------------------------------------------------------
-  # SOC från BMS:en (milstolpe 3)
+  # Batteristatus ur `22 01 01 09` (0x7E4 -> 0x7EC), 62 byte
   # -------------------------------------------------------------------------
-  # Svaret på `22 01 01 09` är 62 byte: B1 = 0x62 (svar på 0x22), B2-B3 =
-  # dataidentifieraren 01 01, B4.. = data. SOC ligger i payload-byte 8 och
-  # skalas /2 (0x69 = 105 -> 52,5 %).
+  # Byte-index nedan är 1-baserade i den *ihopsatta* UDS-payloaden: byte 1 =
+  # 0x62, byte 2-3 = dataidentifieraren 01 01, byte 4 = första databyten.
   #
-  # Obs om index: WiCAN-profilen skriver B10/2 och JejuSoul:s CSV e/2, men
-  # deras index räknar ISO-TP-PCI-bytena mellan CAN-framarna (WiCAN) eller
-  # hoppar över svarsheadern (CSV). Här räknas den *ihopsatta* UDS-payloaden,
-  # där SOC är byte 8. Kontrollerat mot en riktig e-Niro/Kona-trace, se
-  # tests/host/isotp_tests.cpp.
+  # Källa: JejuSouls Torque-CSV för Kona/Niro EV (003_..._BMS.csv), där
+  # variabel a = payload-byte 4, b = byte 5 och så vidare. Varje offset nedan är
+  # kontrollerad mot en riktig 62-byte-trace (tests/host/isotp_tests.cpp):
+  # 362,2 V packspänning, 0,0 A, 3,76 V som högsta och lägsta cell (cell 24 och
+  # 86), 12,4 V på 12 V-batteriet, 12-13 °C i packen och 52,5 % SOC hänger ihop.
+  #
+  # WiCAN-profilens B-nummer (README:s tabell) är *inte* payload-byte: deras
+  # index hoppar mellan -2 och -5 byte beroende på fält. docs/CANBUS.md har
+  # omräkningstabellen WiCAN B -> payload-byte -> Torque-variabel.
+  #
+  # Alla sensorer i den här gruppen delar på *en* läsning per varv: komponenten
+  # cachar svaret så länge som sensorernas eget update_interval (10 s), i
+  # stället för att fråga BMS:en en gång per sensor.
   #
   # Uteblivet svar (bilen sover, bus off, timeout) ger unknown — aldrig 0.
-  # min_value 0,5 % finns för att 0,0 % i praktiken alltid betyder felläsning
-  # (t.ex. fel byte), och då är "unknown" ärligare än en påhittad nolla.
   - platform: isotp
     id: soc
     name: "Batteri SOC"
@@ -181,11 +187,443 @@ sensor:
     tx_id: 0x7E4
     rx_id: 0x7EC
     request: "22 01 01 09"
+    # 0,0 % i praktiken alltid felläsning -> unknown hellre än påhittad nolla.
     byte: 8
     bytes: 1
     scale: 0.5
     min_value: 0.5
     max_value: 100.5
+
+  # Packspänning, byte 16-17, /10. e-Niro: 200-480 V är rimligt.
+  - platform: isotp
+    id: hv_v
+    name: "Batterispänning"
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 10s
+    isotp_id: isotp_bus
+    tx_id: 0x7E4
+    rx_id: 0x7EC
+    request: "22 01 01 09"
+    byte: 16
+    bytes: 2
+    scale: 0.1
+    min_value: 200
+    max_value: 480
+
+  # Packström, byte 14-15, signed, /10. Tecken enligt Kias konvention:
+  # positivt = urladdning (bilen drar), negativt = laddning (energi in i
+  # batteriet). Verifierat mot tracen: 0x0000 = 0,0 A med bilen avstängd.
+  # Visar bilen omvänt tecken, sätt scale: -0.1 — inget annat behöver ändras.
+  - platform: isotp
+    id: hv_a
+    name: "Batteriström"
+    unit_of_measurement: "A"
+    device_class: current
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 10s
+    isotp_id: isotp_bus
+    tx_id: 0x7E4
+    rx_id: 0x7EC
+    request: "22 01 01 09"
+    byte: 14
+    bytes: 2
+    signed: true
+    scale: 0.1
+    min_value: -350
+    max_value: 350
+
+  # Packeffekt = spänning x ström, ur *samma* svar (times: andra fältet i
+  # payloaden). 0,1 V x 0,0001 A = kW, dvs 362,2 V * 0,0120 kA = 4,35 kW.
+  - platform: isotp
+    id: hv_w
+    name: "Batterieffekt"
+    unit_of_measurement: "kW"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 2
+    update_interval: 10s
+    isotp_id: isotp_bus
+    tx_id: 0x7E4
+    rx_id: 0x7EC
+    request: "22 01 01 09"
+    byte: 16
+    bytes: 2
+    scale: 0.1
+    times:
+      byte: 14
+      bytes: 2
+      signed: true
+      scale: 0.0001
+    min_value: -200
+    max_value: 200
+
+  # Cellspänningar och vilka celler de sitter i, byte 27-30 (/50).
+  - platform: isotp
+    id: hv_c_v_max
+    name: "Cellspänning högsta"
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 2
+    update_interval: 10s
+    isotp_id: isotp_bus
+    tx_id: 0x7E4
+    rx_id: 0x7EC
+    request: "22 01 01 09"
+    byte: 27
+    bytes: 1
+    scale: 0.02
+    min_value: 2.5
+    max_value: 4.5
+
+  - platform: isotp
+    id: hv_c_v_min
+    name: "Cellspänning lägsta"
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 2
+    update_interval: 10s
+    isotp_id: isotp_bus
+    tx_id: 0x7E4
+    rx_id: 0x7EC
+    request: "22 01 01 09"
+    byte: 29
+    bytes: 1
+    scale: 0.02
+    min_value: 2.5
+    max_value: 4.5
+
+  - platform: isotp
+    id: hv_c_v_max_no
+    name: "Cellnummer högsta cellspänning"
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 10s
+    isotp_id: isotp_bus
+    tx_id: 0x7E4
+    rx_id: 0x7EC
+    request: "22 01 01 09"
+    byte: 28
+    bytes: 1
+    min_value: 1
+    max_value: 99
+
+  - platform: isotp
+    id: hv_c_v_min_no
+    name: "Cellnummer lägsta cellspänning"
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 10s
+    isotp_id: isotp_bus
+    tx_id: 0x7E4
+    rx_id: 0x7EC
+    request: "22 01 01 09"
+    byte: 30
+    bytes: 1
+    min_value: 1
+    max_value: 99
+
+  # Temperaturer, byte 18-23 och 26, signed heltal i °C (ingen skalning).
+  # byte 20-23 är de fyra modulsensorerna (Torque: "Battery Module 01..04"),
+  # byte 26 är inloppstemperaturen ("Battery Inlet Temperature"). Femte
+  # modulsensorn i WiCAN-profilen (B28) finns inte i den dokumenterade
+  # avkodningen — se docs/CANBUS.md.
+  - platform: isotp
+    id: hv_t_max
+    name: "Batteritemperatur högsta"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 10s
+    isotp_id: isotp_bus
+    tx_id: 0x7E4
+    rx_id: 0x7EC
+    request: "22 01 01 09"
+    byte: 18
+    bytes: 1
+    signed: true
+    min_value: -40
+    max_value: 80
+
+  - platform: isotp
+    id: hv_t_min
+    name: "Batteritemperatur lägsta"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 10s
+    isotp_id: isotp_bus
+    tx_id: 0x7E4
+    rx_id: 0x7EC
+    request: "22 01 01 09"
+    byte: 19
+    bytes: 1
+    signed: true
+    min_value: -40
+    max_value: 80
+
+  - platform: isotp
+    id: hv_t_1
+    name: "Batteritemperatur modul 1"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 10s
+    isotp_id: isotp_bus
+    tx_id: 0x7E4
+    rx_id: 0x7EC
+    request: "22 01 01 09"
+    byte: 20
+    bytes: 1
+    signed: true
+    min_value: -40
+    max_value: 80
+
+  - platform: isotp
+    id: hv_t_2
+    name: "Batteritemperatur modul 2"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 10s
+    isotp_id: isotp_bus
+    tx_id: 0x7E4
+    rx_id: 0x7EC
+    request: "22 01 01 09"
+    byte: 21
+    bytes: 1
+    signed: true
+    min_value: -40
+    max_value: 80
+
+  - platform: isotp
+    id: hv_t_3
+    name: "Batteritemperatur modul 3"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 10s
+    isotp_id: isotp_bus
+    tx_id: 0x7E4
+    rx_id: 0x7EC
+    request: "22 01 01 09"
+    byte: 22
+    bytes: 1
+    signed: true
+    min_value: -40
+    max_value: 80
+
+  - platform: isotp
+    id: hv_t_4
+    name: "Batteritemperatur modul 4"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 10s
+    isotp_id: isotp_bus
+    tx_id: 0x7E4
+    rx_id: 0x7EC
+    request: "22 01 01 09"
+    byte: 23
+    bytes: 1
+    signed: true
+    min_value: -40
+    max_value: 80
+
+  - platform: isotp
+    id: hv_t_inlet
+    name: "Batteritemperatur inlopp"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 10s
+    isotp_id: isotp_bus
+    tx_id: 0x7E4
+    rx_id: 0x7EC
+    request: "22 01 01 09"
+    byte: 26
+    bytes: 1
+    signed: true
+    min_value: -40
+    max_value: 80
+
+  # 12 V-batteriet, byte 33, /10. Viktigast av allt för hälsolarm: under ~12,0 V
+  # med bilen avstängd betyder att blybatteriet håller på att ta slut.
+  - platform: isotp
+    id: lv_v
+    name: "12 V-batterispänning"
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 10s
+    isotp_id: isotp_bus
+    tx_id: 0x7E4
+    rx_id: 0x7EC
+    request: "22 01 01 09"
+    byte: 33
+    bytes: 1
+    scale: 0.1
+    # 0,0 V är alltid en felläsning (rätt byte ger 11-14 V) -> unknown.
+    min_value: 1
+    max_value: 16
+
+  # Livstidsräknare: laddad energi, byte 42-45, 32-bitars big-endian /10.
+  # total_increasing, inte measurement: det är en monoton räknare, och HA:s
+  # långtidsstatistik räknar då ut förbrukningen rätt i stället för att
+  # medelvärdesbilda en summa.
+  - platform: isotp
+    id: kwh_charged
+    name: "Laddad energi livstid"
+    unit_of_measurement: "kWh"
+    device_class: energy
+    state_class: total_increasing
+    accuracy_decimals: 1
+    update_interval: 10s
+    isotp_id: isotp_bus
+    tx_id: 0x7E4
+    rx_id: 0x7EC
+    request: "22 01 01 09"
+    byte: 42
+    bytes: 4
+    scale: 0.1
+    min_value: 0
+    max_value: 500000
+
+  # -------------------------------------------------------------------------
+  # Batterihälsa ur `22 01 05 07` (0x7E4 -> 0x7EC), var 60:e sekund
+  # -------------------------------------------------------------------------
+  # Samma payload-index som ovan (1 = 0x62). Källa: Torque-CSV:ns 0x220105-rader
+  # (SOH = ((z<<8)+aa)/10, SOC Display = af/2, Minimum Deterioration =
+  # ((ac<<8)+ad)/10, ...). Inget svar från den här dataidentifieraren finns i
+  # den dokumenterade tracen, så offsetarna är mindre säkra än gruppen ovan:
+  # faller ett värde utanför min/max loggas payloadens 16 första byte och
+  # sensorn blir unknown. WiCAN-profilen pekar på SOC_D en byte senare (se
+  # docs/CANBUS.md); rimlighetskollen är att SOC display ligger nära SOC BMS.
+  - platform: isotp
+    id: soh
+    name: "Batteri SOH"
+    unit_of_measurement: "%"
+    device_class: battery
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 60s
+    isotp_id: isotp_bus
+    tx_id: 0x7E4
+    rx_id: 0x7EC
+    request: "22 01 05 07"
+    byte: 29
+    bytes: 2
+    scale: 0.1
+    min_value: 0
+    max_value: 100
+
+  - platform: isotp
+    id: soc_d
+    name: "Batteri SOC display"
+    unit_of_measurement: "%"
+    device_class: battery
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 60s
+    isotp_id: isotp_bus
+    tx_id: 0x7E4
+    rx_id: 0x7EC
+    request: "22 01 05 07"
+    byte: 35
+    bytes: 1
+    scale: 0.5
+    min_value: 0.5
+    max_value: 100.5
+
+  # "Minimum Deterioration" i den dokumenterade avkodningen: hur mycket sämsta
+  # cellen tappat, i procent (0-100). WiCAN kallar samma fält HV_C_D_MIN och
+  # läser det som volt; källan med flest fält (Torque-CSV:n) säger procent, och
+  # det är vad som publiceras här.
+  - platform: isotp
+    id: cell_deterioration_min
+    name: "Sämsta cellens degradering"
+    unit_of_measurement: "%"
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 60s
+    isotp_id: isotp_bus
+    tx_id: 0x7E4
+    rx_id: 0x7EC
+    request: "22 01 05 07"
+    byte: 32
+    bytes: 2
+    scale: 0.1
+    min_value: 0
+    max_value: 100
+
+  - platform: isotp
+    id: cell_deterioration_max_no
+    name: "Cellnummer mest degraderad"
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 60s
+    isotp_id: isotp_bus
+    tx_id: 0x7E4
+    rx_id: 0x7EC
+    request: "22 01 05 07"
+    byte: 31
+    bytes: 1
+    min_value: 1
+    max_value: 99
+
+  - platform: isotp
+    id: cell_deterioration_min_no
+    name: "Cellnummer minst degraderad"
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 60s
+    isotp_id: isotp_bus
+    tx_id: 0x7E4
+    rx_id: 0x7EC
+    request: "22 01 05 07"
+    byte: 34
+    bytes: 1
+    min_value: 1
+    max_value: 99
+
+  # -------------------------------------------------------------------------
+  # Odometer ur `22 B0 02` hos 0x7C6 -> 0x7CE, var 60:e sekund
+  # -------------------------------------------------------------------------
+  # Fysisk adressering: svararen är request-ID + 8, alltså 0x7CE (inte 0x7EE —
+  # det är svaret till en request på 0x7E6). Byte 5-6, 16-bitars big-endian, km;
+  # 2 byte räcker till 65 535 km. Saknas svar kommer inget värde: sensorn blir
+  # unknown. Stämmer inte värdet mot bilens mätarställning är det här bytet som
+  # ska justeras (WiCAN-profilen ger tre olika bud: [B5:B6], [B12:B14] och
+  # [B13:B14]) — se docs/CANBUS.md.
+  - platform: isotp
+    id: odometer
+    name: "Odometer"
+    unit_of_measurement: "km"
+    device_class: distance
+    state_class: total_increasing
+    accuracy_decimals: 0
+    update_interval: 60s
+    isotp_id: isotp_bus
+    tx_id: 0x7C6
+    rx_id: 0x7CE
+    request: "22 B0 02"
+    byte: 5
+    bytes: 2
+    min_value: 0
+    max_value: 1500000
 
   # Hälsomätare: rör sig i HA när bussen talar. Noll = bilen sover eller
   # ingen kontakt (RX-kabel/transceiver).

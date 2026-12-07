@@ -12,28 +12,30 @@ passenger on the bus, never a driver: it reads and it answers the transport
 protocol, nothing else. See [Read-only by design](#read-only-by-design) for what
 that means in bytes.
 
-The project is a work in progress. Milestones 1-3 (ESPHome base, passive CAN
-listening, and the ISO-TP layer that reads state of charge) are in this
-repository; the remaining battery sensors follow. Honest status for every step
-is in [Status](#status).
+The project is a work in progress. Milestones 1-4 (ESPHome base, passive CAN
+listening, the ISO-TP layer and every battery signal) are in this repository; the
+dashboard and the deep sleep behaviour follow. Honest status for every step is in
+[Status](#status).
 
 ## What it reports
 
 | Sensor | Unit | How it is derived | Implemented |
 |--------|------|-------------------|-------------|
 | State of charge (SOC) | % | `B10/2` (payload byte 8, see note) | yes, milestone 3 |
-| Pack voltage | V | `[B19:B20]/10` | milestone 4 |
-| Pack current | A | `(65536-([B17:B18]))/10` | milestone 4 |
-| Pack power | W | voltage times current | milestone 4 |
-| Cell voltage max / min | V | `B31/50` / `B34/50` | milestone 4 |
-| Cell temperature max / min | raw | `B21` / `B22` | milestone 4 |
-| Module temperatures 1-5 | raw | `B23`, `B25`, `B26`, `B27`, `B28` | milestone 4 |
-| 12 V battery | V | `B38*0.1` | milestone 4 |
-| Energy charged | counter, 0.1 steps | `([B49:B50]*65536+[B51:B52])/10` | milestone 4 |
-| State of health (SOH) | % | `[B34:B35]/10` | milestone 4 |
-| Display SOC | % | `B41/2` | milestone 4 |
-| Weakest / strongest cell number | index | `B39` / `B36` | milestone 4 |
-| Odometer | counter | `[B5:B6]` | milestone 4 |
+| Pack voltage | V | `[B19:B20]/10` (payload byte 16-17) | yes, milestone 4 |
+| Pack current | A | signed 16-bit at payload byte 14-15, `/10` | yes, milestone 4 |
+| Pack power | kW | voltage times current, from the same answer | yes, milestone 4 |
+| Cell voltage max / min | V | `B31/50` / `B34/50` (payload byte 27 / 29) | yes, milestone 4 |
+| Cell number max / min | index | payload byte 28 / 30 | yes, milestone 4 |
+| Cell temperature max / min | °C | payload byte 18 / 19 | yes, milestone 4 |
+| Module temperatures 1-4 | °C | payload byte 20-23 | yes, milestone 4 |
+| Inlet temperature | °C | payload byte 26 | yes, milestone 4 |
+| 12 V battery | V | `B38*0.1` (payload byte 33) | yes, milestone 4 |
+| Energy charged | counter, 0.1 steps | `([B49:B50]*65536+[B51:B52])/10` (payload byte 42-45) | yes, milestone 4 |
+| State of health (SOH) | % | `[B34:B35]/10` (payload byte 29-30) | yes, milestone 4 |
+| Display SOC | % | payload byte 35 | yes, milestone 4 |
+| Weakest / strongest cell number | index | payload byte 31 / 34 | yes, milestone 4 |
+| Odometer | counter | `[B5:B6]` (payload byte 5-6) | yes, milestone 4, offset unverified |
 
 **Note on byte offsets.** The `B` numbers above are the ones used by the WiCAN
 profile and by the JejuSoul CSV, and they are not offsets into the reassembled
@@ -42,6 +44,16 @@ expression parser indexes the concatenated frames), the CSV skips the three-byte
 `62 01 01` response header. The firmware works on the reassembled payload and
 therefore addresses SOC as payload byte 8 (`scale: 0.5` in `niro-obd.yaml`);
 `0x69` = 105 gives 52.5 %, which matches a real e-Niro trace.
+
+The CSV letters are the reliable index: variable `a` is payload byte 4, so
+`byte = letter index + 3` (`e` -> 8, `ad` -> 33, `am` -> 42). WiCAN's numbers
+are not consistent with that mapping - the difference to the payload byte is -2
+for SOC, -3 for voltage/current/temperature, -4 for the maximum cell voltage
+and -5 for cell numbers and the 12 V battery - which is why every offset in the
+firmware comes from the CSV and was then checked against a real capture.
+[docs/CANBUS.md](docs/CANBUS.md#signalerna-i-payloaden) has the full
+WiCAN / CSV / payload table, and `tests/host/spec_tests.py` fails if the YAML
+drifts from it.
 
 The offsets above refer to the byte positions of the UDS response; the full request
 definitions, with the exact formulas and their source, are in
@@ -176,9 +188,17 @@ The profile also defines `REGEN_MAX` (`[B11:B12]/100`), `POWER_MAX`
 | `HV_C_D_MIN_NO` | `B39` | cell number |
 | `HV_C_D_MAX_NO` | `B36` | cell number |
 
-`HV_C_D_MIN` is the voltage of the weakest cell and `HV_C_D_MIN_NO` tells you
-which cell that is; together they explain a sudden loss of range far better than
-the pack voltage alone.
+`HV_C_D_MIN` is named as a voltage in the WiCAN profile, but the CSV calls the
+same field *Minimum Deterioration* and gives it a 0-100 % range. The firmware
+publishes it as `Sämsta cellens degradering` in %, together with the number of
+the weakest cell, because a deterioration percentage next to the cell number
+explains a sudden loss of range better than the pack voltage alone. If the car
+turns out to report volts there (3.6-4.2), only the unit and the scale in
+`niro-obd.yaml` change.
+
+`SOC_D` (`af/2` in the CSV, payload byte 35) is the display SOC and should sit
+within a few percentage points of the BMS SOC; that is the check that settles
+whether the offset is right. The WiCAN profile points at the neighbouring byte.
 
 **Request 3 - odometer.** Profile string `22B002`, sent with the header set to
 `0x7C6`.
@@ -270,8 +290,8 @@ run on. Nothing has been verified in a car yet.
 | 1 | ESPHome on the ESP32-C3: Wi-Fi, encrypted API, OTA, no CAN at all | **Delivered in code.** `esphome config` validates and the firmware compiles (ESPHome 2026.11, esp-idf 5.5, flash 45.5 %, RAM 31.5 %). Boot, Wi-Fi join, discovery in Home Assistant and OTA are **not** verified on hardware yet - no board has been on the bench. |
 | 2 | Passive listening at 500 kbit/s, frame logging, frames-per-second sensor | **Delivered in code.** TWAI runs in `LISTENONLY` at 500 kbit/s with a wildcard `on_frame` trigger, rate-limited logging and health sensors (frames/s, total, TX/RX error counters, bus-off, last frame). `esphome config` validates and the firmware compiles (flash 46.5 %, RAM 31.7 %). No frame has been received from a car yet: there is no board and no car on the bench, see [docs/CANBUS.md](docs/CANBUS.md) for the bench procedure. |
 | 3 | ISO-TP component and SOC from the first request | **Delivered in code.** `components/isotp` implements the receive side of ISO 15765-2 (single frame, first frame, consecutive frames with a rolling sequence number, flow control with configurable block size and STmin, separate first/consecutive frame timeouts, padding 0x00/0xAA) and publishes `Batteri SOC` every 10 s from `22 01 01 09`. The transport is plain C++ and is exercised on the host by `tests/host/run_isotp_tests.sh` against a simulated ECU, including the real 62-byte e-Niro response. `esphome config` validates and the firmware compiles (flash 47.0 %, RAM 31.8 %). **Not verified in a car:** no request has been answered by a real BMS yet, so the ±2 percentage-point agreement with the car's own display is still open. |
-| 4 | Remaining signals: 12 V battery, temperatures, cell voltages, SOH, odometer | **Planned.** |
-| 5 | Home Assistant entities with `state_class` so long-term statistics are kept, plus a dashboard view | **Planned.** |
+| 4 | Remaining signals: 12 V battery, temperatures, cell voltages, SOH, odometer | **Delivered in code.** `components/isotp` now publishes 23 entities from three requests: `22 01 01 09` (17 fields, every 10 s), `22 01 05 07` (SOH, display SOC, deterioration, cell numbers, every 60 s) and `22 B0 02` on `0x7C6` -> `0x7CE` (odometer, every 60 s). Every numeric sensor carries `state_class`, a `device_class`, a unit and Swedish names; the two counters (energy charged, odometer) use `total_increasing` so statistics work. The sensors of a group share one exchange per cycle through a cache, so 17 fields cost one request every 10 s instead of 17. Byte offsets come from the JejuSoul CSV (`letter index + 3`) and every `22 01 01 09` field is checked against the real 62-byte trace (362.2 V, 3.76 V cells, 12.4 V, 52.5 %); host tests: `run_isotp_tests.sh`, `run_extract_tests.sh`, `run_cache_tests.sh`, `spec_tests.py`. `esphome config` validates and the firmware compiles (flash 47.4 %, RAM 32.7 %). **Not verified in a car:** the battery-health offsets and the odometer offset have no capture behind them, see [docs/CANBUS.md](docs/CANBUS.md). |
+| 5 | Home Assistant entities with `state_class` so long-term statistics are kept, plus a dashboard view | **Partly done in milestone 4:** the entities, `state_class` and statistics support are in place. The dashboard view is **planned**. |
 
 A milestone is only marked delivered when the code is in this repository and
 builds; it is only marked verified when it has run against the car.

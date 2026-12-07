@@ -33,6 +33,8 @@ void IsoTpComponent::dump_config() {
                 static_cast<unsigned>(this->config_.first_frame_timeout_ms),
                 static_cast<unsigned>(this->config_.consecutive_frame_timeout_ms));
   ESP_LOGCONFIG(TAG, "  Max response length: %u bytes", static_cast<unsigned>(this->config_.max_response_len));
+  ESP_LOGCONFIG(TAG, "  Answers are cached per data identifier for as long as the asking sensor's update interval,");
+  ESP_LOGCONFIG(TAG, "  so the sensors of a group cost one exchange per cycle.");
 }
 
 bool IsoTpComponent::send_frame(uint32_t can_id, const uint8_t *data, uint8_t len) {
@@ -59,8 +61,23 @@ void IsoTpComponent::log_callback_(void *context, int level, const char *message
 }
 
 bool IsoTpComponent::request_read(uint32_t tx_id, uint32_t rx_id, const std::vector<uint8_t> &request,
-                                  std::vector<uint8_t> &out, uint32_t timeout_ms) {
+                                  std::vector<uint8_t> &out, uint32_t timeout_ms, uint32_t max_age_ms) {
   out.clear();
+  const uint32_t now = millis();
+  this->last_cached_ = false;
+
+  if (const isotp_tp::CacheSlot *entry =
+          this->cache_.find(tx_id, rx_id, request, now, max_age_ms);
+      entry != nullptr) {
+    this->last_cached_ = true;
+    ESP_LOGV(TAG, "using the answer for 0x%03X read %u ms ago", tx_id, static_cast<unsigned>(now - entry->stored_at_ms));
+    if (!entry->ok) {
+      return false;
+    }
+    out = entry->payload;
+    return true;
+  }
+
   if (this->can_bus_ == nullptr) {
     ESP_LOGE(TAG, "No canbus component configured");
     return false;
@@ -71,6 +88,16 @@ bool IsoTpComponent::request_read(uint32_t tx_id, uint32_t rx_id, const std::vec
     return false;
   }
 
+  const bool ok = this->exchange_(tx_id, rx_id, request, out, timeout_ms);
+  // Failures are cached too, with the same lifetime as answers: ten sensors
+  // reading one data identifier must not each wait out the timeout.
+  this->cache_.store(tx_id, rx_id, request, ok, out, millis());
+  return ok;
+}
+
+bool IsoTpComponent::exchange_(uint32_t tx_id, uint32_t rx_id, const std::vector<uint8_t> &request,
+                               std::vector<uint8_t> &out, uint32_t timeout_ms) {
+  out.clear();
   const uint32_t started = millis();
   isotp_tp::Status status = this->link_.start(tx_id, rx_id, request, started);
   if (status != isotp_tp::Status::BUSY) {

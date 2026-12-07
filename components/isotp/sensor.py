@@ -26,6 +26,7 @@ CONF_OFFSET = "offset"
 CONF_SIGNED = "signed"
 CONF_MIN_VALUE = "min_value"
 CONF_MAX_VALUE = "max_value"
+CONF_TIMES = "times"
 
 IsoTpSensor = isotp_ns.class_(
     "IsoTpSensor", sensor.Sensor, cg.PollingComponent
@@ -63,6 +64,16 @@ def validate_request(value: Any) -> list[int]:
     return request
 
 
+FIELD_SCHEMA = cv.Schema(
+    {
+        cv.Required(CONF_BYTE): cv.int_range(min=1, max=255),
+        cv.Optional(CONF_BYTES, default=1): cv.int_range(min=1, max=4),
+        cv.Optional(CONF_SCALE, default=1.0): cv.float_,
+        cv.Optional(CONF_OFFSET, default=0.0): cv.float_,
+        cv.Optional(CONF_SIGNED, default=False): cv.boolean,
+    }
+)
+
 CONFIG_SCHEMA = (
     sensor.sensor_schema(
         IsoTpSensor,
@@ -81,6 +92,9 @@ CONFIG_SCHEMA = (
             cv.Optional(CONF_SCALE, default=1.0): cv.float_,
             cv.Optional(CONF_OFFSET, default=0.0): cv.float_,
             cv.Optional(CONF_SIGNED, default=False): cv.boolean,
+            # Optional second field in the same answer, multiplied with the
+            # first: volts x kiloamperes = kilowatts, for instance.
+            cv.Optional(CONF_TIMES): FIELD_SCHEMA,
             cv.Optional(CONF_MIN_VALUE): cv.float_,
             cv.Optional(CONF_MAX_VALUE): cv.float_,
             cv.Optional(CONF_TIMEOUT, default="500ms"): cv.positive_time_period_milliseconds,
@@ -113,4 +127,15 @@ async def to_code(config: ConfigType) -> None:
         cg.add(var.set_min_value(config[CONF_MIN_VALUE]))
     if CONF_MAX_VALUE in config:
         cg.add(var.set_max_value(config[CONF_MAX_VALUE]))
+    if CONF_TIMES in config:
+        times = config[CONF_TIMES]
+        cg.add(
+            var.set_times(
+                times[CONF_BYTE],
+                times[CONF_BYTES],
+                times[CONF_SCALE],
+                times[CONF_OFFSET],
+                times[CONF_SIGNED],
+            )
+        )
     cg.add(var.set_timeout_ms(config[CONF_TIMEOUT].total_milliseconds))

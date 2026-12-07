@@ -12,6 +12,7 @@
 #include "esphome/components/canbus/canbus.h"
 #include "esphome/core/component.h"
 #include "esphome/core/hal.h"
+#include "isotp_cache.h"
 #include "isotp_protocol.h"
 
 namespace esphome::isotp {
@@ -35,23 +36,37 @@ class IsoTpComponent : public Component, public isotp_tp::Sender {
   // isotp_tp::Sender
   bool send_frame(uint32_t can_id, const uint8_t *data, uint8_t len) override;
 
-  /// Runs one ISO-TP exchange: sends `request` as a single frame, waits for the
-  /// response (single or multi frame) and returns it in `out`. Blocks for at
-  /// most `timeout_ms`, pumping the CAN driver while it waits, and returns
-  /// false on any error - the caller must then publish "unknown", never 0.
+  /// Returns the answer to `request`, reusing a cached answer when one exists
+  /// for the same (tx id, rx id, request) and is younger than `max_age_ms`.
+  /// Sensors pass their own update interval, so a group of fields read from the
+  /// same data identifier costs one exchange per cycle, not one per field.
+  /// Blocks for at most `timeout_ms` on a cache miss, pumping the CAN driver
+  /// while it waits. Returns false on any error - the caller must then publish
+  /// "unknown", never 0.
   bool request_read(uint32_t tx_id, uint32_t rx_id, const std::vector<uint8_t> &request,
-                    std::vector<uint8_t> &out, uint32_t timeout_ms);
+                    std::vector<uint8_t> &out, uint32_t timeout_ms, uint32_t max_age_ms = 0);
 
   isotp_tp::Status last_status() const { return this->link_.status(); }
   std::string last_error() const { return isotp_tp::status_name(this->link_.status()); }
+  /// True if the last request_read() was answered from the cache instead of by
+  /// the ECU. Used to keep the log quiet: a failing group would otherwise print
+  /// one warning per sensor instead of one per cycle.
+  bool last_answer_cached() const { return this->last_cached_; }
 
  protected:
   static void log_callback_(void *context, int level, const char *message);
+
+  bool exchange_(uint32_t tx_id, uint32_t rx_id, const std::vector<uint8_t> &request, std::vector<uint8_t> &out,
+                 uint32_t timeout_ms);
 
   canbus::Canbus *can_bus_{nullptr};
   // config_ must outlive link_, which keeps a reference to it.
   isotp_tp::Config config_{};
   isotp_tp::Link link_{this, config_};
+  bool last_cached_{false};
+  /// Answers are shared by every sensor reading the same request; see
+  /// isotp_cache.h for why and tests/host/run_cache_tests.sh for the proof.
+  isotp_tp::ResponseCache cache_{4};
 };
 
 }  // namespace esphome::isotp
