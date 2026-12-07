@@ -18,6 +18,9 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 
+# Värdtester (tests/host/run_isotp_tests.sh bygger hit)
+build/
+
 # Editor/OS
 .vscode/
 .idea/

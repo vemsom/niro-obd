@@ -28,7 +28,7 @@ OBD 4/5 (GND) ────────────────────┴─
 
 SuperMini 3V3 ── SN65HVD230 VCC (3,3 V)
 SuperMini GND ── SN65HVD230 GND
-SuperMini GPIO5 (TX) ── (ej inkopplad; SN65HVD230 D först i milstolpe 3)
+SuperMini GPIO5 (TX) ── SN65HVD230 D  (kopplas in i milstolpe 3; krävs för flow control)
 SN65HVD230 R ── SuperMini GPIO4 (RX)   (GPIO4 kan väcka ur deep sleep)
 SN65HVD230 CANH ── OBD 6
 SN65HVD230 CANL ── OBD 14
@@ -72,16 +72,17 @@ Matningsvägen, i ordning från OBD-kontakten:
   controllern ska kunna se aktivitet på bussen. Det skiljer sig från TJA1051T/3
   genom att mottagaren går i lågeffektläge — att den då avkodar 500 kbit/s
   felfritt är inte specificerat i databladet.
-- **Därför sitter Rs kvar på jord.** Skyddet mot oavsiktlig sändning tas i
-  stället i två steg som inte påverkar mottagningen: D-pinnen är fysiskt
-  okopplad, och TWAI:n körs i `LISTENONLY` där drivrutinen vägrar sända
-  (se [CANBUS.md](CANBUS.md#varför-det-inte-kan-sändas)). Vill du ha även den
-  chipinterna drivaren avstängd går det att koppla `Rs` till 3,3 V — mät då
-  först att frames/s-mätaren orkar följa trafiken innan det blir permanent.
+- **Därför sitter Rs kvar på jord.** Skyddet mot oavsiktlig sändning sitter i
+  koden i stället: `components/isotp` vägrar allt annat än 0x22-läsningar och
+  ISO-TP flow control, och requesten får vara högst 7 byte (se
+  [CANBUS.md](CANBUS.md#vad-som-får-sändas)). Vill du ha även den chipinterna
+  drivaren avstängd går det att koppla `Rs` till 3,3 V — mät då först att
+  frames/s-mätaren orkar följa trafiken innan det blir permanent.
 - **Milestone 1 och 2: koppla inte in D (TX) alls.** Utan TX kan dongeln
   fysiskt inte sända en enda frame, vilket är det starkaste read-only-skyddet
-  som finns. TX kopplas in först i milstolpe 3, när ISO-TP kräver flow
-  control-frames.
+  som finns. Från milstolpe 3 måste D in: ISO-TP kräver flow control-frames.
+  Har du byggt för milstolpe 2 kan du alltså låta D vara okopplad — då stiger
+  bara TX-felräknaren och SOC blir `unknown`.
 - **120 Ω-terminering: montera normalt ingen.** Bilen har redan 120 Ω i båda
   ändar av bussen. Mät mellan pinne 6 och 14 med tändningen av: ~60 Ω betyder
   att bussen är korrekt terminerad, ~120 Ω betyder att ena änden saknas. Sätt

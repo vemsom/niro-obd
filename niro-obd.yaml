@@ -1,18 +1,27 @@
 ---
-# DIY OBD-läsare för Kia e-Niro DE (SHP26G) — milstolpe 2.
-# Passiv CAN-lyssning på 500 kbit/s. Allt som rör bussen är läsning:
-# TWAI:n körs i LISTENONLY (ack:ar aldrig, vägrar sända) och transceiverns
-# D-pinne är inte inkopplad. Det finns ingen canbus.send i den här filen.
+# DIY OBD-läsare för Kia e-Niro DE (SHP26G) — milstolpe 3.
+# Läser SOC från BMS:ens UDS-svar på `22 01 01 09` (CAN 0x7E4 -> 0x7EC).
+# Svaret är 62 byte och kommer som ISO-TP first frame + consecutive frames;
+# transportlagret ligger i components/isotp (egen C++-komponent).
+# Det enda som någonsin sänds är UDS-tjänst 0x22 och ISO-TP flow control —
+# inga 0x2E/0x31/0x10 eller andra skriv-/rutintjänster finns i koden.
 # Hemligheter ligger i secrets.yaml (gitignorerad). Se secrets.yaml.example.
 
 substitutions:
   device_name: niro-obd
   friendly_name: Niro OBD
 
+# Egna komponenter i repo:t. `components/isotp` är ISO-TP-lagret +
+# sensor-plattformen som läser ut en byte ur svaret.
+external_components:
+  - source:
+      type: local
+      path: components
+
 esphome:
   name: ${device_name}
   friendly_name: ${friendly_name}
-  comment: Read-only OBD-läsare, milstolpe 2 (passiv CAN-lyssning)
+  comment: Read-only OBD-läsare, milstolpe 3 (ISO-TP + SOC)
   # Ingen web_server: all konfiguration sker via HA/ESPHome-API:t.
 
 esp32:
@@ -53,24 +62,22 @@ wifi:
   power_save_mode: light
 
 # ---------------------------------------------------------------------------
-# Passiv CAN-lyssning
+# CAN + ISO-TP
 # ---------------------------------------------------------------------------
-# Läget LISTENONLY sätter TWAI i TWAI_MODE_LISTEN_ONLY: den tar emot frames
-# utan att skicka ACK och driverutiner sänder aldrig på bussen. Dessutom
-# returnerar esp32_can::send_message() alltid ERROR_FAIL i det här läget, så
-# även en framtida canbus.send-action skulle vara verkningslös. Sista barriären
-# är fysisk: SN65HVD230:s D-pinne kopplas in först i milstolpe 3.
+# Milstolpe 3 måste kunna sända: request `22 01 01 09` och de flow control-
+# frames som ISO-TP kräver. TWAI körs därför i NORMAL-läge. Det förutsätter
+# att SN65HVD230:s D-pinne (GPIO5) är inkopplad — innan den är det går inga
+# frames ut, TX-felräknaren stiger och ISO-TP-läsningen rapporterar fel
+# (sensorn blir "unknown", aldrig 0).
 canbus:
   - platform: esp32_can
     id: can_bus
-    # can_id är bara default-ID för canbus.send — schemat kräver fältet.
-    # Vi sänder aldrig, så värdet används inte.
+    # can_id är bara default-ID för canbus.send — vi använder aldrig den
+    # actionen; ISO-TP-komponenten sätter ID per frame.
     can_id: 0
     bit_rate: 500KBPS
-    mode: LISTENONLY
+    mode: NORMAL
     rx_pin: GPIO4
-    # TX-pinnen måste anges av schemat men drivs aldrig i LISTENONLY och
-    # kopplas inte till transceivern förrän milstolpe 3.
     tx_pin: GPIO5
     # e-Niro:s diagnosbuss ligger typiskt på några hundra frames/s. 64 platser
     # i RX-kön gör att en WiFi-paus inte tappar frames.
@@ -112,6 +119,23 @@ canbus:
               ESP_LOGI("can", "%s", line);
 
 # ---------------------------------------------------------------------------
+# ISO-TP transport + SOC från BMS:en
+# ---------------------------------------------------------------------------
+# Komponenten sänder requesten som en single frame, svarar med flow control på
+# first frame och sätter ihop consecutive frames (sekvensnummer 1..F som rullar
+# över). Tiderna nedan är N_Bs/N_Cr-liknande: 150 ms att vänta på första
+# svarsframen respektive på varje consecutive frame.
+isotp:
+  id: isotp_bus
+  canbus_id: can_bus
+  padding: 0x00            # bilens egna frames är nollpaddade
+  block_size: 0x00         # 0 = svara en enda flow control, skicka allt
+  st_min: 0x00             # 0 = så fort ECU:n kan
+  first_frame_timeout: 150ms
+  consecutive_frame_timeout: 150ms
+  max_response_length: 256 # BMS-status är 62 byte; taket skyddar minnet
+
+# ---------------------------------------------------------------------------
 # Tillstånd (endast läsning)
 # ---------------------------------------------------------------------------
 globals:
@@ -129,6 +153,40 @@ globals:
     initial_value: '"ingen frame mottagen"'
 
 sensor:
+  # -------------------------------------------------------------------------
+  # SOC från BMS:en (milstolpe 3)
+  # -------------------------------------------------------------------------
+  # Svaret på `22 01 01 09` är 62 byte: B1 = 0x62 (svar på 0x22), B2-B3 =
+  # dataidentifieraren 01 01, B4.. = data. SOC ligger i payload-byte 8 och
+  # skalas /2 (0x69 = 105 -> 52,5 %).
+  #
+  # Obs om index: WiCAN-profilen skriver B10/2 och JejuSoul:s CSV e/2, men
+  # deras index räknar ISO-TP-PCI-bytena mellan CAN-framarna (WiCAN) eller
+  # hoppar över svarsheadern (CSV). Här räknas den *ihopsatta* UDS-payloaden,
+  # där SOC är byte 8. Kontrollerat mot en riktig e-Niro/Kona-trace, se
+  # tests/host/isotp_tests.cpp.
+  #
+  # Uteblivet svar (bilen sover, bus off, timeout) ger unknown — aldrig 0.
+  # min_value 0,5 % finns för att 0,0 % i praktiken alltid betyder felläsning
+  # (t.ex. fel byte), och då är "unknown" ärligare än en påhittad nolla.
+  - platform: isotp
+    id: soc
+    name: "Batteri SOC"
+    unit_of_measurement: "%"
+    device_class: battery
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 10s
+    isotp_id: isotp_bus
+    tx_id: 0x7E4
+    rx_id: 0x7EC
+    request: "22 01 01 09"
+    byte: 8
+    bytes: 1
+    scale: 0.5
+    min_value: 0.5
+    max_value: 100.5
+
   # Hälsomätare: rör sig i HA när bussen talar. Noll = bilen sover eller
   # ingen kontakt (RX-kabel/transceiver).
   - platform: template
@@ -151,7 +209,9 @@ sensor:
     update_interval: 10s
     lambda: return (float) id(can_frames_total);
 
-  # TX-felräknaren är kvittot på att vi inte sänder: den ska stå på 0.
+  # TX-felräknaren ska stå på 0 under normal körning. Den stiger bara när en
+  # frame inte kan sändas — typiskt för att SN65HVD230:s D-pinne (GPIO5) inte
+  # är inkopplad än, eller för att ingen annan nod ACK:ar på bussen.
   - platform: template
     id: can_tx_error_counter
     name: "CAN TX-felräknare"

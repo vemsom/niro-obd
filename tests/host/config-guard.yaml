@@ -1,0 +1,46 @@
+# Guard test: this configuration MUST be rejected by `esphome config`.
+#
+# The request uses UDS service 0x2E (WriteDataByIdentifier), which this device
+# must never send. Two independent layers refuse it:
+#   * components/isotp/sensor.py rejects anything but 0x22 at config time,
+#   * isotp_tp::Link::start() refuses it again at runtime (tested in
+#     tests/host/isotp_tests.cpp).
+#
+# Run: esphome config tests/host/config-guard.yaml   # expected to fail
+
+esphome:
+  name: isotp-guard-test
+
+esp32:
+  board: esp32-c3-devkitm-1
+  framework:
+    type: esp-idf
+
+external_components:
+  - source:
+      type: local
+      path: ../../components
+
+logger:
+  hardware_uart: USB_SERIAL_JTAG
+
+canbus:
+  - platform: esp32_can
+    id: can_bus
+    can_id: 0
+    bit_rate: 500KBPS
+    rx_pin: GPIO4
+    tx_pin: GPIO5
+
+isotp:
+  id: isotp_bus
+  canbus_id: can_bus
+
+sensor:
+  - platform: isotp
+    name: "write attempt - must be rejected"
+    isotp_id: isotp_bus
+    tx_id: 0x7E4
+    rx_id: 0x7EC
+    request: "2E 01 01 00"
+    byte: 1
